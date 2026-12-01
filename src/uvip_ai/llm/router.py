@@ -1763,6 +1763,7 @@ async def llm_infographic(
     city: Optional[str] = Form(None, description="Kota/Region (opsional)"),
     urban_character: Optional[str] = Form(None, description="Karakter urban (opsional, else infer LLM)"),
     heritage_status: Optional[str] = Form(None, description="Status heritage (opsional)"),
+    use_ai_poster: bool = Form(False, description="True = render poster pakai OpenAI gpt-image-1.5; default False = render Pillow tajam (no blur)"),
 ):
     """Langkah 3 rangkaian: terima foto hasil generate -> infografis (TIDAK generate ulang).
 
@@ -1860,39 +1861,45 @@ async def llm_infographic(
 
     advice = out["infographic"]
 
-    # Infografis AI: gpt-image-1.5 edit dari foto AFTER + prompt poster pendek.
+    # Render infografis: default Pillow (tajam, no blur, bebas typo).
+    # Jika use_ai_poster=True, pakai gpt-image-1.5 edit dan fallback ke Pillow bila gagal.
     stem = _target_stem({"result_path": str(after_path)}, str(after_path))
     uvi = perc.get("uvi_score")
     uvi_val = float(uvi) if isinstance(uvi, (int, float)) else None
-    image_prompt = infographic_mod.build_infographic_image_prompt(
-        advice=advice, metrics=seg, uvi_score=uvi_val,
-        project_name=project_name, photo_id=photo_id, location=loc,
-        city=city_val, lat=lat, lon=lon,
-        urban_character=urban_character, heritage_status=heritage_status,
-    )
-    info_path = None
-    try:
-        gen_info = await _openai_edit_image(
-            image_path=after_path, prompt=image_prompt,
-            model=settings.openai_image_model, size="1536x1024", count=1,
+    meta = {
+        "project_name": (project_name or "").strip(),
+        "photo_id": (photo_id or "").strip(),
+        "location": loc,
+        "city": city_val or "",
+        "urban_character": (urban_character or "").strip() or str(advice.get("urban_character") or ""),
+        "heritage_status": (heritage_status or "").strip() or str(advice.get("heritage_status") or ""),
+    }
+    info_path = output_path(INFOGRAPHICS_DIR, "infographic_", stem, ".png")
+    if use_ai_poster:
+        image_prompt = infographic_mod.build_infographic_image_prompt(
+            advice=advice, metrics=seg, uvi_score=uvi_val,
+            project_name=project_name, photo_id=photo_id, location=loc,
+            city=city_val, lat=lat, lon=lon,
+            urban_character=urban_character, heritage_status=heritage_status,
         )
-        info_path = output_path(INFOGRAPHICS_DIR, "infographic_", stem, ".png")
-        info_path.write_bytes(base64.b64decode(gen_info["items"][0]["b64_json"]))
-    except HTTPException as exc:
-        # Fallback: render Pillow supaya tetap ada PNG walau AI gagal.
-        logger.warning("Gagal generate infografis AI (%s) - fallback Pillow", exc.detail)
-        meta = {
-            "project_name": (project_name or "").strip(),
-            "photo_id": (photo_id or "").strip(),
-            "location": loc,
-            "city": city_val or "",
-            "urban_character": str(advice.get("urban_character") or ""),
-            "heritage_status": str(advice.get("heritage_status") or ""),
-        }
-        info_path = output_path(INFOGRAPHICS_DIR, "infographic_", stem, ".png")
+        try:
+            gen_info = await _openai_edit_image(
+                image_path=after_path, prompt=image_prompt,
+                model=settings.openai_image_model, size="1536x1024", count=1,
+            )
+            info_path.write_bytes(base64.b64decode(gen_info["items"][0]["b64_json"]))
+        except HTTPException as exc:
+            logger.warning("Gagal generate infografis AI (%s) - fallback Pillow", exc.detail)
+            infographic_mod.render_infographic_png(
+                photo_path=after_path, advice=advice, meta=meta,
+                uvi_score=uvi_val, out_path=info_path,
+                metrics=seg, lat=lat, lon=lon,
+            )
+    else:
         infographic_mod.render_infographic_png(
             photo_path=after_path, advice=advice, meta=meta,
             uvi_score=uvi_val, out_path=info_path,
+            metrics=seg, lat=lat, lon=lon,
         )
 
     return {
