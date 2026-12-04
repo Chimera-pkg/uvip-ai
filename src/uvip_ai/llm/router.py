@@ -1855,6 +1855,7 @@ async def llm_infographic(
             "generated_image_url": upload_url(after_path),
             "infographic": None,
             "infographic_url": None,
+            "infographic_portrait_url": None,
             "error": str(exc.detail),
             "prompt": prompt_text,
         }
@@ -1875,13 +1876,15 @@ async def llm_infographic(
         "heritage_status": (heritage_status or "").strip() or str(advice.get("heritage_status") or ""),
     }
     info_path = output_path(INFOGRAPHICS_DIR, "infographic_", stem, ".png")
+    portrait_path = output_path(INFOGRAPHICS_DIR, "infographic_mobile_", stem, ".png")
     if use_ai_poster:
-        image_prompt = infographic_mod.build_infographic_image_prompt(
+        prompt_kwargs = dict(
             advice=advice, metrics=seg, uvi_score=uvi_val,
             project_name=project_name, photo_id=photo_id, location=loc,
             city=city_val, lat=lat, lon=lon,
             urban_character=urban_character, heritage_status=heritage_status,
         )
+        image_prompt = infographic_mod.build_infographic_image_prompt(**prompt_kwargs)
         try:
             gen_info = await _openai_edit_image(
                 image_path=after_path, prompt=image_prompt,
@@ -1895,16 +1898,37 @@ async def llm_infographic(
                 uvi_score=uvi_val, out_path=info_path,
                 metrics=seg, lat=lat, lon=lon,
             )
+
+        mobile_prompt = infographic_mod.build_infographic_mobile_image_prompt(**prompt_kwargs)
+        try:
+            gen_mobile = await _openai_edit_image(
+                image_path=after_path, prompt=mobile_prompt,
+                model=settings.openai_image_model, size="1024x1536", count=1,
+            )
+            portrait_path.write_bytes(base64.b64decode(gen_mobile["items"][0]["b64_json"]))
+        except HTTPException as exc:
+            logger.warning("Gagal generate infografis AI mobile (%s) - fallback Pillow", exc.detail)
+            infographic_mod.render_infographic_portrait_png(
+                photo_path=after_path, advice=advice, meta=meta,
+                uvi_score=uvi_val, out_path=portrait_path,
+                metrics=seg, lat=lat, lon=lon,
+            )
     else:
         infographic_mod.render_infographic_png(
             photo_path=after_path, advice=advice, meta=meta,
             uvi_score=uvi_val, out_path=info_path,
             metrics=seg, lat=lat, lon=lon,
         )
+        infographic_mod.render_infographic_portrait_png(
+            photo_path=after_path, advice=advice, meta=meta,
+            uvi_score=uvi_val, out_path=portrait_path,
+            metrics=seg, lat=lat, lon=lon,
+        )
 
     return {
         "generated_image_url": upload_url(after_path),
         "infographic_url": upload_url(info_path) if info_path else None,
+        "infographic_portrait_url": upload_url(portrait_path) if portrait_path else None,
         "infographic": advice,
         "raw_image_url": upload_url(before_path),
         "model": out.get("model_used"),
