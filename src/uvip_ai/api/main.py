@@ -913,7 +913,11 @@ def _run_video_task(task_id: str, video_path: Path,
     # palsu). Jangan jadikan async lagi tanpa executor.
     """Background task untuk process video frame-by-frame dengan segmentation."""
     try:
-        from uvip_ai.pipeline.video_processor import VideoProcessor
+        from uvip_ai.pipeline.video_processor import (
+            VideoProcessor,
+            apply_rotation,
+            prepare_upright_capture,
+        )
         # seg_model via get_seg_model() for caching and CUDA probe
 
         with video_tasks_lock:
@@ -927,10 +931,15 @@ def _run_video_task(task_id: str, video_path: Path,
         logger.info("Model ready for task %s in %.0fs", task_id, time.time() - t0)
         processor = VideoProcessor(output_dir=str(VIDEOS_DIR))
 
-        # Open video
+        # Open video & pastikan orientasi tegak (honor metadata rotasi HP)
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise ValueError(f"Cannot open video: {video_path}")
+
+        rotation_deg = prepare_upright_capture(video_path, cap)
+        raw_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        raw_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        upright_w, upright_h = (raw_h, raw_w) if rotation_deg in (90, 270) else (raw_w, raw_h)
 
         original_fps = cap.get(cv2.CAP_PROP_FPS)
         if not (isinstance(original_fps, (int, float)) and original_fps > 0 and original_fps < 1000):
@@ -944,8 +953,9 @@ def _run_video_task(task_id: str, video_path: Path,
             video_tasks[task_id]["video_info"] = {
                 "original_fps": original_fps,
                 "target_fps": target_fps,
-                "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                "width": upright_w,
+                "height": upright_h,
+                "rotation_applied": rotation_deg,
             }
 
         # Frame TIDAK ditahan di RAM. Server kecil (RAM ~9GB) OOM/EAGAIN kalau
@@ -963,18 +973,24 @@ def _run_video_task(task_id: str, video_path: Path,
                 f"disk hampir penuh: sisa {free/1024**2:.0f}MB, perkiraan butuh "
                 f"{est_bytes/1024**2:.0f}MB + 200MB. Kosongkan disk server dulu.")
 
-        # Process frames
+        # Process frames (sampling excel_mode=True tiap ~1 detik agar 8 indeks UVI setara foto)
         frame_idx = 0
         frame_pcts = []
+        sampled_metrics = []
+        sample_stride = max(1, int(round(target_fps)))
         start_time = time.time()
         while True:
             ret, frame = cap.read()
             if not ret:
                 break
+            frame = apply_rotation(frame, rotation_deg)
             image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = seg_model.infer(image, max_resolution=768)
+            use_excel = (frame_idx % sample_stride == 0)
+            result = seg_model.infer(image, max_resolution=768, excel_mode=use_excel)
             seg_map = result["seg_map"]
             frame_pcts.append(result.get("pct_by_class", {}))
+            if use_excel and _is_excel_metrics(result.get("metrics")):
+                sampled_metrics.append(result["metrics"])
             overlay = processor.create_overlay(frame, seg_map, alpha=overlay_alpha)
             if not cv2.imwrite(str(frames_dir / f"f_{frame_idx:06d}.jpg"), overlay,
                                [cv2.IMWRITE_JPEG_QUALITY, 92]):
@@ -1026,7 +1042,16 @@ def _run_video_task(task_id: str, video_path: Path,
         class_keys = sorted({k for p in frame_pcts for k in p})
         avg_pct = {k: sum(p.get(k, 0.0) for p in frame_pcts) / n for k in class_keys}
         h, w = frame_size if frame_size else (0, 0)
-        unified = build_unified_metrics(avg_pct, (h, w), processing_time_ms)
+        avg_metrics = None
+        if sampled_metrics:
+            avg_metrics = {}
+            trim = max(1, len(sampled_metrics) // 10) if len(sampled_metrics) >= 5 else 0
+            for k in INDEX_KEYS:
+                vals = sorted(float(m[k]) for m in sampled_metrics)
+                if trim:
+                    vals = vals[trim:-trim]
+                avg_metrics[k] = sum(vals) / len(vals)
+        unified = build_unified_metrics(avg_pct, (h, w), processing_time_ms, metrics=avg_metrics)
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         result_path = RESULTS_DIR / f"result_video_{task_id}.json"
         result_response = {

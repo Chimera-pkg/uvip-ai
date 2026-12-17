@@ -14,8 +14,10 @@ Flow:
 """
 from __future__ import annotations
 
+import json
 import logging
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +90,81 @@ def display_color_bgr(class_id: int) -> tuple[int, int, int]:
     return (b, g, r)
 
 
+_ROTATE_CV2 = {
+    90: cv2.ROTATE_90_CLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+}
+
+
+def detect_video_rotation(video_path: Path, cap: Any = None) -> int:
+    """Deteksi sudut rotasi searah jarum jam (0, 90, 180, 270) dari metadata video.
+
+    Membaca `ffprobe` (`tags.rotate` / `side_data_list.rotation`) lebih dulu,
+    lalu fallback ke `cv2.CAP_PROP_ORIENTATION_META` bila `ffprobe` tidak tersedia.
+    """
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "quiet",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream_tags=rotate:stream_side_data=rotation",
+                    "-of", "json",
+                    str(video_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                streams = data.get("streams") or []
+                if streams:
+                    stream = streams[0]
+                    tag_rot = (stream.get("tags") or {}).get("rotate")
+                    if tag_rot is not None:
+                        deg = int(round(float(tag_rot))) % 360
+                        if deg in _ROTATE_CV2:
+                            return deg
+                    for sd in stream.get("side_data_list") or []:
+                        if "rotation" in sd:
+                            # Display Matrix FFmpeg bertanda negatif untuk rotasi searah jarum jam.
+                            deg = (-int(round(float(sd["rotation"])))) % 360
+                            if deg in _ROTATE_CV2:
+                                return deg
+        except Exception as exc:
+            logger.debug("ffprobe orientation check failed for %s: %s", video_path, exc)
+
+    if cap is not None and hasattr(cv2, "CAP_PROP_ORIENTATION_META"):
+        try:
+            deg = int(round(float(cap.get(cv2.CAP_PROP_ORIENTATION_META)))) % 360
+            if deg in _ROTATE_CV2:
+                return deg
+        except Exception:
+            pass
+    return 0
+
+
+def prepare_upright_capture(video_path: Path, cap: Any) -> int:
+    """Siapkan VideoCapture agar orientasi frame deterministik dan kembalikan rotasi manual."""
+    auto_prop = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+    if auto_prop is not None:
+        disabled = cap.set(auto_prop, 0)
+        if not disabled and cap.get(auto_prop) == 1:
+            return 0
+    return detect_video_rotation(video_path, cap)
+
+
+def apply_rotation(frame: np.ndarray, rotation_deg: int) -> np.ndarray:
+    """Putar frame agar tegak sesuai sudut searah jarum jam (0, 90, 180, 270)."""
+    code = _ROTATE_CV2.get(rotation_deg)
+    return cv2.rotate(frame, code) if code is not None else frame
+
+
 class VideoProcessor:
     """Process video frames dengan segmentation overlay."""
 
@@ -105,6 +182,7 @@ class VideoProcessor:
         if not cap.isOpened():
             raise ValueError(f"Cannot open video: {video_path}")
 
+        rotation_deg = prepare_upright_capture(video_path, cap)
         frame_paths = []
         frame_idx = 0
         original_fps = cap.get(cv2.CAP_PROP_FPS)
@@ -118,6 +196,7 @@ class VideoProcessor:
                 ret, frame = cap.read()
                 if not ret:
                     break
+                frame = apply_rotation(frame, rotation_deg)
 
                 if frame_idx % skip_ratio == 0:
                     frame_path = self.temp_frames_dir / f"frame_{frame_idx:06d}.jpg"
